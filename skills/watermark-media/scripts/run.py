@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Prepare a fresh warterMarkeTools checkout and run a reviewed local media selection."""
+"""从 GitHub 更新 watermark-media，按用户确认的方案处理本地素材。"""
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -32,14 +33,8 @@ def check_output_dir(directory):
         raise ValueError(f"成品不能保存到 Codex 缓存或工作目录 {directory}，请指定其他目录")
 
 
-def prepare(work, options):
+def prepare(work, commit, options):
     repo, env = work / "tool", work / "venv"
-    subprocess.run(["git", "clone", "-q", "--depth=1", "--no-tags", REPO, repo],
-                   check=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-    commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
-    for name in ("watermark.py", "provenance.py", "requirements.txt"):
-        if not (repo / name).is_file() or (repo / name).is_symlink():
-            raise ValueError(f"最新提交 {commit} 缺少常规文件 {name}")
     python = env / "bin/python"
     if shutil.which("uv"):
         subprocess.run(["uv", "venv", "-q", "--no-project", "--python", "3.12", env], check=True)
@@ -69,7 +64,7 @@ print(json.dumps([list(w.FORMATS), list(w.VIDEO_SUFFIXES),
         [python, "-B", "-c", probe, "probe", *options], cwd=repo, text=True))
     versions = dict(zip(("Python", "Pillow", "numpy", "av", "cryptography"), versions))
     print(f"GitHub {commit} · requirements.txt ✓ · {versions}", file=sys.stderr, flush=True)
-    return [python, "-B", repo / "watermark.py"], commit, versions, images, videos
+    return [python, "-B", repo / "watermark.py"], versions, images, videos
 
 
 def select(job, logo, output, images, videos):
@@ -139,13 +134,7 @@ def select(job, logo, output, images, videos):
     return rows, filtered
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("job", type=Path, help="JSON 任务文件，默认仅预检")
-    action = parser.add_mutually_exclusive_group()
-    action.add_argument("--preview", type=int, metavar="N", help="仅试做第 N 个文件，从 1 开始")
-    action.add_argument("--apply", metavar="PLAN", help="按已确认的预检编号处理")
-    args = parser.parse_args()
+def run(args, work, commit):
     job = json.loads(args.job.read_text(encoding="utf-8"))
     if not isinstance(job, dict):
         raise ValueError("任务文件应为 JSON 对象")
@@ -189,60 +178,122 @@ def main():
     if args.apply is not None and "output" not in job:
         raise ValueError("正式处理前请用户选择原文件旁生成副本或指定本次成品目录")
 
-    with tempfile.TemporaryDirectory(prefix="watermark-tool-") as temp:
-        command, commit, versions, images, videos = prepare(Path(temp), options)
-        rows, filtered = select(job, logo, output, images, videos)
-        assets = [p for p in (logo, style.get("font")) if p]
-        stamps = [Path(p).expanduser().stat().st_mtime_ns for p in assets]
-        snapshot = json.dumps([commit, versions, job, stamps, rows], sort_keys=True)
-        plan = hashlib.sha256(snapshot.encode()).hexdigest()[:16]
-        print(json.dumps(dict(commit=commit, versions=versions, plan=plan,
-                              output=str(output) if output else job.get("output"),
-                              selected=Counter(r["media"] for r in rows),
-                              existing=sum(r["exists"] for r in rows), filtered=filtered), ensure_ascii=False),
-              flush=True)
-        if args.preview is not None:
-            if not 1 <= args.preview <= len(rows):
-                raise ValueError("试样序号超出范围")
-            rows = [rows[args.preview - 1]]
-            row = rows[0]
-            src = Path(row["source"])
-            folder = Path(tempfile.mkdtemp(prefix="watermark-preview-"))
-            row["output"] = str(folder / ("preview" + (".mp4" if row["media"] == "video" else src.suffix)))
-            row["exists"] = False
-        elif args.apply is None:
-            for index, row in enumerate(rows, 1):
-                print(json.dumps(dict(index=index, **row), ensure_ascii=False))
-            return 0
-        elif args.apply != plan:
-            raise ValueError("版本、依赖、输入、参数或目标有变化，请重新预检并确认，未写入成品")
+    command, versions, images, videos = prepare(work, commit, options)
+    rows, filtered = select(job, logo, output, images, videos)
+    assets = [p for p in (logo, style.get("font")) if p]
+    stamps = [Path(p).expanduser().stat().st_mtime_ns for p in assets]
+    snapshot = json.dumps([commit, versions, job, stamps, rows], sort_keys=True)
+    plan = hashlib.sha256(snapshot.encode()).hexdigest()[:16]
+    print(json.dumps(dict(commit=commit, versions=versions, plan=plan,
+                          output=str(output) if output else job.get("output"),
+                          selected=Counter(r["media"] for r in rows),
+                          existing=sum(r["exists"] for r in rows), filtered=filtered), ensure_ascii=False),
+          flush=True)
+    if args.preview is not None:
+        if not 1 <= args.preview <= len(rows):
+            raise ValueError("试样序号超出范围")
+        rows = [rows[args.preview - 1]]
+        row = rows[0]
+        src = Path(row["source"])
+        folder = Path(tempfile.mkdtemp(prefix="watermark-preview-"))
+        row["output"] = str(folder / ("preview" + (".mp4" if row["media"] == "video" else src.suffix)))
+        row["exists"] = False
+    elif args.apply is None:
+        for index, row in enumerate(rows, 1):
+            print(json.dumps(dict(index=index, **row), ensure_ascii=False))
+        return 0
+    elif args.apply != plan:
+        raise ValueError("版本、依赖、输入、参数或目标有变化，请重新预检并确认，未写入成品")
 
-        counts = Counter()
-        for row in rows:
-            dest = Path(row["output"])
-            if dest.exists() or dest.is_symlink():
-                status, detail = "skipped", "目标已存在"
+    counts = Counter()
+    for row in rows:
+        dest = Path(row["output"])
+        if dest.exists() or dest.is_symlink():
+            status, detail = "skipped", "目标已存在"
+        else:
+            result = subprocess.run([*command, row["source"], *options, "-o", dest],
+                                    text=True, capture_output=True)
+            summary = result.stdout.rstrip()
+            if (result.returncode == 0 and summary.endswith("处理结束：成功 1，跳过 0，失败 0")
+                    and dest.is_file() and dest.stat().st_size):
+                status, detail = "success", ""
+            elif result.returncode == 0 and summary.endswith("处理结束：成功 0，跳过 1，失败 0"):
+                status, detail = "skipped", "工具跳过"
             else:
-                result = subprocess.run([*command, row["source"], *options, "-o", dest],
-                                        text=True, capture_output=True)
-                summary = result.stdout.rstrip()
-                if (result.returncode == 0 and summary.endswith("处理结束：成功 1，跳过 0，失败 0")
-                        and dest.is_file() and dest.stat().st_size):
-                    status, detail = "success", ""
-                elif result.returncode == 0 and summary.endswith("处理结束：成功 0，跳过 1，失败 0"):
-                    status, detail = "skipped", "工具跳过"
-                else:
-                    status, detail = "failed", (result.stderr or result.stdout).strip()
-            counts[status] += 1
-            print(json.dumps(dict(**row, status=status, detail=detail), ensure_ascii=False), flush=True)
-        print(json.dumps(dict(total=len(rows), counts=counts)))
-        return int(bool(counts["failed"]))
+                status, detail = "failed", (result.stderr or result.stdout).strip()
+        counts[status] += 1
+        print(json.dumps(dict(**row, status=status, detail=detail), ensure_ascii=False), flush=True)
+    print(json.dumps(dict(total=len(rows), counts=counts)))
+    return int(bool(counts["failed"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job", nargs="?", type=Path, help="JSON 任务文件，默认仅预检")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--sync", action="store_true", help="更新 Skill 并显示本次操作说明，不读取素材")
+    action.add_argument("--preview", type=int, metavar="N", help="仅试做第 N 个文件，从 1 开始")
+    action.add_argument("--apply", metavar="PLAN", help="按已确认的预检编号处理")
+    args = parser.parse_args()
+    if (args.sync and args.job) or (not args.sync and not args.job):
+        parser.error("请单独使用 --sync 或提供 JSON 任务文件")
+
+    with tempfile.TemporaryDirectory(prefix="watermark-tool-") as temp:
+        work = Path(temp).resolve()
+        repo = work / "tool"
+        subprocess.run(["git", "clone", "-q", "--depth=1", "--no-tags", REPO, repo],
+                       check=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        commit = subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip()
+        skill = repo / "skills/watermark-media"
+        files = ("scripts/run.py", "agents/openai.yaml", "SKILL.md")
+        required = [repo / name for name in ("watermark.py", "provenance.py", "requirements.txt")]
+        required.extend(skill / name for name in files)
+        for path in required:
+            if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"最新提交 {commit} 缺少常规文件 {path.relative_to(repo)}")
+        instructions = (skill / "SKILL.md").read_text(encoding="utf-8")
+        header = instructions.split("---", 2)
+        if (len(header) != 3 or header[0] or "name: watermark-media" not in header[1].splitlines()
+                or "--sync" not in header[2]):
+            raise ValueError("GitHub 上的 Skill 说明不完整或不支持自动更新")
+        # Load the checkout as a module so its job code runs without cloning again.
+        latest = runpy.run_path(str(skill / "scripts/run.py")).get("run")
+        if not callable(latest):
+            raise ValueError("GitHub 上的 Skill 缺少任务入口")
+
+        # Only refresh a regular Codex installation. Never edit the developer checkout.
+        dest = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser() / "skills/watermark-media"
+        if (not dest.is_symlink() and dest.resolve() == Path(__file__).resolve().parents[1]
+                and not (dest / ".git").exists() and not (dest.parent.parent / ".git").exists()):
+            dest = dest.resolve()
+            changes = []
+            for name in files:
+                target = dest / name
+                if target.resolve() != target or not target.is_file():
+                    raise ValueError(f"安装不完整或包含链接，未更新 {target}")
+                if target.read_bytes() != (skill / name).read_bytes():
+                    changes.append(name)
+            if changes:
+                try:
+                    with tempfile.TemporaryDirectory(dir=dest, prefix=".update-") as stage:
+                        for name in changes:
+                            shutil.copy2(skill / name, Path(stage) / Path(name).name)
+                        for name in changes:
+                            (Path(stage) / Path(name).name).replace(dest / name)
+                except OSError as error:
+                    print(f"无法完整写回本地 Skill，本次使用 GitHub {commit}：{error}", file=sys.stderr)
+
+        if args.sync:
+            print(f"watermark-media GitHub {commit}", file=sys.stderr)
+            print(instructions, end="")
+            return 0
+        return latest(args, work, commit)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except subprocess.CalledProcessError as error:
-        sys.exit(f"工具下载、依赖或水印预检未通过，退出码 {error.returncode}，请查看上方错误")
-    except (ValueError, OSError, KeyError, TypeError) as error:
+        sys.exit(f"Skill 更新、依赖或水印预检未通过，退出码 {error.returncode}，请查看上方错误")
+    except (ValueError, OSError, KeyError, TypeError, SyntaxError) as error:
         sys.exit(f"处理停止，{error}")
