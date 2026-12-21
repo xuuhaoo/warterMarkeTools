@@ -1,0 +1,10 @@
+# Python 3.10 uses Pillow 12.x; Python 3.11–3.15 can use Pillow 13.x.
+Pillow>=12.3.0,<14
+# DCT-based pixel tracing; pip selects a compatible NumPy for the Python/macOS version.
+numpy>=2.2,<3
+# Bundled FFmpeg wheels: Intel macOS 11+, Apple Silicon macOS 14+.
+# Python 3.10 selects PyAV 17.x; newer Python versions select a compatible release.
+av>=17.1,<20
+# Ed25519 signatures for independently stored source provenance records.
+# Intel uses 48.x universal2 wheels; newer releases ship ARM-only macOS wheels.
+cryptography>=48.0.1,<51
