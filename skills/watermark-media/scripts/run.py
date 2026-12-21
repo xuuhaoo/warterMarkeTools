@@ -12,8 +12,24 @@ import sys
 import tempfile
 import unicodedata
 from collections import Counter
+from fnmatch import fnmatchcase
 
 REPO = "https://github.com/xuuhaoo/warterMarkeTools.git"
+HOME = Path.home()
+CODEX_DIRS = tuple(str(path.expanduser().resolve()).casefold() + "/" for path in (
+    HOME / ".codex", Path(os.environ.get("CODEX_HOME") or HOME / ".codex"),
+    Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "codex",
+    HOME / "Library/Caches/Codex", HOME / "Library/Caches/com.openai.codex",
+    HOME / "Library/Application Support/Codex/Cache",
+))
+CODEX_SESSION = str((HOME / "Documents/Codex").resolve()).casefold() + "/????-??-??/*/"
+
+
+def check_output_dir(directory):
+    # Compare whole directory names, including on case-insensitive macOS volumes.
+    path = str(directory).casefold() + "/"
+    if path.startswith(CODEX_DIRS) or fnmatchcase(path, CODEX_SESSION):
+        raise ValueError(f"成品不能保存到 Codex 缓存或工作目录 {directory}，请指定其他目录")
 
 
 def prepare(work, options):
@@ -103,12 +119,14 @@ def select(job, logo, output, images, videos):
             if output:
                 dest = output / root.name / rel if folder and dirs > 1 else output / rel
                 dest = dest.with_suffix(suffix)
-                if not dest.resolve().is_relative_to(output):
-                    raise ValueError(f"输出链接越出所选目录 {dest}")
             elif job.get("output") == "beside":
                 dest = src.with_name(src.stem + "_watermarked" + suffix)
             if dest:
-                key = unicodedata.normalize("NFC", str(dest.resolve())).casefold()
+                resolved = dest.resolve()
+                if output and not resolved.is_relative_to(output):
+                    raise ValueError(f"输出链接越出所选目录 {dest}")
+                check_output_dir(resolved.parent)
+                key = unicodedata.normalize("NFC", str(resolved)).casefold()
                 if key in destinations:
                     raise ValueError(f"{destinations[key]} 和 {src} 输出重名 {dest}，请分开输出")
                 if dest.is_symlink() or dest.is_dir():
@@ -161,12 +179,15 @@ def main():
     options.append("--no-overwrite")
     output = None
     if "output" in job and job["output"] != "beside":
+        if not isinstance(job["output"], str) or not job["output"].strip():
+            raise ValueError("请选择原文件旁生成副本，或指定本次成品目录的绝对路径")
         output = Path(job["output"]).expanduser()
         if not output.is_absolute() or (output.exists() and not output.is_dir()):
-            raise ValueError("output 需为绝对目录路径或 beside")
+            raise ValueError("output 需为用户指定的独立目录绝对路径或 beside")
         output = output.resolve()
+        check_output_dir(output)
     if args.apply is not None and "output" not in job:
-        raise ValueError("正式处理前需指定 output")
+        raise ValueError("正式处理前请用户选择原文件旁生成副本或指定本次成品目录")
 
     with tempfile.TemporaryDirectory(prefix="watermark-tool-") as temp:
         command, commit, versions, images, videos = prepare(Path(temp), options)
@@ -175,7 +196,9 @@ def main():
         stamps = [Path(p).expanduser().stat().st_mtime_ns for p in assets]
         snapshot = json.dumps([commit, versions, job, stamps, rows], sort_keys=True)
         plan = hashlib.sha256(snapshot.encode()).hexdigest()[:16]
-        print(json.dumps(dict(commit=commit, versions=versions, plan=plan, selected=Counter(r["media"] for r in rows),
+        print(json.dumps(dict(commit=commit, versions=versions, plan=plan,
+                              output=str(output) if output else job.get("output"),
+                              selected=Counter(r["media"] for r in rows),
                               existing=sum(r["exists"] for r in rows), filtered=filtered), ensure_ascii=False),
               flush=True)
         if args.preview is not None:

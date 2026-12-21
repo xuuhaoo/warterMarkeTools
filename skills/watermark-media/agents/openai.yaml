@@ -1,4 +1,4 @@
 interface:
   display_name: "图片与视频加水印"
   short_description: "用文字或 Logo 给图片和视频加水印，支持试样调参、批量输出和结果汇总"
-  default_prompt: "用 $watermark-media 给一批图片和视频加水印，先问我水印内容，再试做一个，确认效果和输出位置后再处理其余文件。"
+  default_prompt: "用 $watermark-media 给一批图片和视频加水印，先问我水印内容，再试做一个。等我确认效果并选择在原文件旁生成副本或另存到本次指定的目录后，再正式处理。"
